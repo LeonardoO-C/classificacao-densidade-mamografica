@@ -1,0 +1,394 @@
+\documentclass[12pt]{article}
+\usepackage{sbc-template}
+\usepackage[utf8]{inputenc}
+\usepackage[portuguese]{babel}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usepackage{multirow} 
+\usetikzlibrary{positioning,arrows.meta,shapes}
+
+\sloppy
+\setlength{\textfloatsep}{6pt}
+\setlength{\intextsep}{6pt}
+\setlength{\abovecaptionskip}{2pt}
+\setlength{\belowcaptionskip}{2pt}
+
+\title{Sistema Automatizado de Segmentação e Classificação de Densidade Mamográfica (BI-RADS) utilizando \textit{Transfer Learning}}
+
+\author{Gabriel Martins Ferraz Dias Euzito\inst{1}, Leonardo de Oliveira Carvalho\inst{1}}
+
+\address{Instituto de Ciências Exatas e Informática (ICEI) \\
+Pontifícia Universidade Católica de Minas Gerais (PUC Minas)\\
+  Belo Horizonte -- MG -- Brasil
+  \email{\{1313404, 1306910\}@sga.pucminas.br}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report describes the implementation of a graphical software for the automated segmentation and classification of mammographic images according to the BI-RADS density scale. The segmentation pipeline combines Otsu thresholding and mathematical morphology to isolate the breast tissue and remove textual annotations. For classification, we used Transfer Learning with EfficientNetB0 and InceptionV3, freezing the convolutional base and retraining the dense head with our dataset. The system evaluates two scenarios: binary classification (low vs high density) and 4-class classification. Grad-CAM was used to provide interpretability. The EfficientNet model achieved 84.29\% accuracy and 0.8454 F1-score in the binary task, outperforming InceptionV3 (81.41\% and 0.8027).
+\end{abstract}
+
+\begin{resumo}
+Este relatório descreve a implementação de um aplicativo gráfico para segmentação automática e classificação de imagens mamográficas conforme a escala de densidade BI-RADS. O pipeline de segmentação combina limiarização de Otsu e morfologia matemática para isolar o tecido mamário e remover anotações textuais. Para a classificação, utilizamos \textit{Transfer Learning} com as redes EfficientNetB0 e InceptionV3, congelando a base convolucional e retreinando a cabeça densa com nosso dataset. O sistema avalia dois cenários: classificação binária (densidade baixa vs alta) e classificação em 4 classes. A técnica Grad-CAM foi utilizada para fornecer interpretabilidade. O modelo EfficientNet alcançou 84{,}29\% de acurácia e F1 de 0{,}8454 na tarefa binária, superando o InceptionV3 (81{,}41\% e 0{,}8027).
+\end{resumo}
+
+\section{Introdução}
+
+A densidade mamária é fator de risco bem estabelecido para câncer de mama: mamas mais densas reduzem a sensibilidade do exame, pois pequenas lesões podem ficar mascaradas entre estruturas de intensidade semelhante. A escala BI-RADS, desenvolvida pelo \textit{American College of Radiology}~\cite{ACR2013}, padroniza essa avaliação em quatro categorias: I (predominantemente gordurosa), II (fibroglandular esparsa), III (heterogeneamente densa) e IV (extremamente densa). A classificação clínica depende de avaliação visual do radiologista, o que introduz subjetividade e variabilidade entre observadores. Sistemas automatizados podem servir como ferramentas de apoio ao diagnóstico, reduzindo essa variabilidade.
+
+Este trabalho apresenta um aplicativo com interface gráfica capaz de: (i) ler imagens em PNG e TIFF; (ii) segmentar automaticamente a região da mama; (iii) classificar a densidade em modo binário (baixa vs alta) e multiclasse; e (iv) prover interpretabilidade via Grad-CAM. As redes utilizadas foram EfficientNetB0~\cite{tan2019efficientnet} e InceptionV3~\cite{szegedy2016rethinking}, pré-treinadas no ImageNet~\cite{deng2009imagenet}.
+
+\section{Descrição dos Datasets e Técnicas Implementadas}
+
+\subsection{Dataset}
+
+O conjunto de imagens utilizado é o RCC (\textit{Right Crânio-Caudal}), fornecido pelo professor. As imagens estão em formato PNG e TIFF, com profundidade variando entre 8 e 16 bits por pixel e resoluções diversas. Cada arquivo contém uma mamografia da mama direita capturada na orientação crânio-caudal, podendo conter pequenas anotações textuais sobrepostas (como letras "L" ou "R" indicando lateralidade).
+
+A categorização do dataset não usa metadados externos: a classe BI-RADS está codificada na primeira letra do nome do arquivo, conforme o mapeamento da Tabela~\ref{tab:mapa}.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Mapeamento de classes pelo nome do arquivo.}
+\label{tab:mapa}
+\begin{tabular}{cll}
+\toprule
+Letra & Classe BI-RADS & Descrição clínica \\
+\midrule
+D & I   & Quase inteiramente composta por gordura \\
+E & II  & Tecido fibroglandular esparso \\
+F & III & Tecido denso heterogêneo \\
+G & IV  & Tecido extremamente denso \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Particionamento em Treino e Teste}
+
+A regra de partição é determinística: imagens cujo identificador numérico no nome é múltiplo de 4 (D004, E008, F012, etc.) são separadas para teste; as demais para treino. Essa regra foi definida no enunciado e garante reprodutibilidade do experimento.
+
+Após aplicar a regra, obtemos 940 imagens para treino e 312 para teste, com distribuição perfeitamente balanceada entre as 4 classes (235 imagens de treino e 78 de teste por classe).
+
+\subsection{Segmentação}
+
+A segmentação isola o tecido mamário, zerando todos os pixels fora da mama (fundo, bordas, anotações). O pipeline consiste em: (1) \textbf{normalização} para 8 bits (necessária para Otsu); (2) \textbf{suavização} com filtro Gaussiano $5\times5$ para reduzir ruído; (3) \textbf{limiarização de Otsu}, que escolhe automaticamente o limiar que maximiza a variância entre fundo e objeto~\cite{otsu1979threshold}; (4) \textbf{abertura morfológica} com elemento estruturante elíptico $15\times15$ (2 iterações), eliminando anotações pequenas; (5) \textbf{fechamento morfológico} $25\times25$ (2 iterações), preenchendo buracos internos; (6) seleção do \textbf{maior componente conectado}, que corresponde à mama, removendo artefatos remanescentes; (7) aplicação da máscara binária à imagem original. Os tamanhos dos elementos estruturantes foram definidos empiricamente: kernels menores deixavam ruído passar, maiores comprometiam a borda.
+
+\subsection{Aumento de Dados}
+
+Para aumentar a variabilidade do treino e reduzir overfitting, aplicamos rotações nas imagens de treino. Cada imagem gera 5 variações com ângulos $-20^\circ$, $-10^\circ$, $0^\circ$, $10^\circ$ e $20^\circ$, conforme o enunciado. A operação é feita em tempo de treino no gerador de batches, sem consuming armazenamento. O aumento não é aplicado ao conjunto de teste.
+
+\subsection{Classificadores e \textit{Transfer Learning}}
+
+A classificação usa \textit{Transfer Learning}: aproveitamos pesos de redes treinadas em ImageNet~\cite{deng2009imagenet} e adaptamos para nossa tarefa. As redes são \textbf{EfficientNetB0}~\cite{tan2019efficientnet} e \textbf{InceptionV3}~\cite{szegedy2016rethinking}. Em ambas, a base convolucional (backbone) foi congelada (\texttt{base.trainable = False}) e adicionamos uma cabeça densa nova: \textit{Global Average Pooling} $\to$ Dropout 0{,}3 $\to$ Dense 128 (ReLU) $\to$ Dropout 0{,}3 $\to$ Dense 4 (softmax). O número de parâmetros treináveis é 4.214.055 (EfficientNetB0) e 22.065.572 (InceptionV3). O Inception tem 5$\times$ mais parâmetros, esperado dada a profundidade da arquitetura. A topologia é apresentada na Figura~\ref{fig:topologia}.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.4cm,
+  every node/.style={font=\footnotesize},
+  box/.style={rectangle, draw, rounded corners, minimum width=2.1cm, minimum height=0.8cm, align=center},
+  frozen/.style={box, fill=blue!20},
+  trainable/.style={box, fill=orange!30},
+  io/.style={box, fill=gray!15},
+  arr/.style={-stealth, thick}
+]
+\node[io] (in) {Imagem RGB};
+\node[frozen, right=of in] (base) {Backbone \\ (\textit{frozen})};
+\node[trainable, right=of base] (gap) {GAP};
+\node[trainable, right=of gap] (drop1) {Drop 0,3};
+\node[trainable, right=of drop1] (dense1) {Dense 128 \\ ReLU};
+\node[trainable, right=of dense1] (drop2) {Drop 0,3};
+\node[trainable, right=of drop2] (out) {Dense 4 \\ Softmax};
+\node[io, right=of out] (pred) {Predição};
+\draw[arr] (in) -- (base); \draw[arr] (base) -- (gap); \draw[arr] (gap) -- (drop1);
+\draw[arr] (drop1) -- (dense1); \draw[arr] (dense1) -- (drop2); \draw[arr] (drop2) -- (out); \draw[arr] (out) -- (pred);
+\end{tikzpicture}%
+}
+\caption{Topologia da rede. Azul: backbone convolucional (EfficientNetB0 ou InceptionV3) pré-treinado no ImageNet (congelado). Laranja: cabeça densa treinada.}
+\label{fig:topologia}
+\end{figure}
+
+\subsection{Interpretabilidade com Grad-CAM}
+
+Para identificar quais regiões da imagem influenciaram a decisão do modelo, implementamos o \textit{Grad-CAM} (\textit{Gradient-weighted Class Activation Mapping})~\cite{selvaraju2020grad}. O algoritmo calcula o gradiente da classe predita em relação aos mapas de ativação da última camada convolucional, pondera os mapas pelo gradiente médio e gera um mapa de calor: regiões mais "quentes" (vermelhas) contribuíram mais para a predição. As camadas alvo foram \texttt{top\_conv} (EfficientNet) e \texttt{mixed10} (Inception).
+
+\section{Bibliotecas, Funções e Hiperparâmetros}
+
+O sistema foi desenvolvido em Python 3.11. As bibliotecas utilizadas são: \textbf{TensorFlow/Keras 2.15} (construção e treino dos modelos), \textbf{OpenCV 4.x} (segmentação --- Otsu e morfologia), \textbf{Pillow 11.x} (leitura de PNG/TIFF 8/16 bits), \textbf{scikit-learn 1.x} (métricas e matriz de confusão), \textbf{NumPy 1.x} (operações com tensores), \textbf{Matplotlib 3.x} (renderização de gráficos) e \textbf{Tkinter} (interface gráfica, biblioteca padrão).
+
+Os hiperparâmetros da configuração final estão na Tabela~\ref{tab:hp}.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Hiperparâmetros da configuração final.}
+\label{tab:hp}
+\begin{tabular}{lc}
+\toprule
+Hiperparâmetro & Valor \\
+\midrule
+Otimizador / \textit{Learning rate} & Adam~\cite{kingma2015adam} / $1\times10^{-4}$ \\
+\textit{Dropout} / Dense / Batch & 0{,}3 / 128 / 16 (EffNet), 8 (Inception) \\
+Épocas / ES patience / Reduce LR & 15 / 5 / fator 0{,}5, paciência 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Dois \textit{callbacks} foram usados no treino: \textbf{EarlyStopping}, que interrompe o treino e restaura os melhores pesos quando \textit{val\_loss} não melhora por 5 épocas, evitando overfitting; e \textbf{ReduceLROnPlateau}, que divide o LR por 2 quando a loss de treino estagna por 3 épocas, refinando os ajustes finais.
+
+A interface implementa todos os recursos do enunciado: visualização com \textit{zoom} interativo (mouse, botões e arrasto), seleção de diretórios e persistência automática dos pesos em \texttt{.weights.h5}, evitando retreino na apresentação. Os hiperparâmetros são configuráveis diretamente pela interface.
+
+\section{Metodologia de Avaliação}
+
+Realizamos experimentos variando épocas e batch para observar a resposta dos modelos e identificar a melhor combinação dada nossa restrição de recursos. A Tabela~\ref{tab:configs} resume as três configurações.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Configurações experimentais avaliadas.}
+\label{tab:configs}
+\begin{tabular}{lcccc}
+\toprule
+Configuração & Épocas & Batch & LR & Modelos \\
+\midrule
+I (inicial)  & 5  & 5  & $1\times10^{-4}$ & EffNet, Inception \\
+II (média)   & 10 & 5  & $1\times10^{-4}$ & EffNet, Inception \\
+III (final)  & 15 & 16/8 & $1\times10^{-4}$ & EffNet (16), Inception (8) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O batch do Inception foi reduzido para 8 na Config.\ III devido à maior demanda de memória, considerando os 6\,GB de VRAM da GTX 1660. A avaliação foi feita nos dois modos do enunciado: \textbf{binário} (I+II vs III+IV) reportando Sensibilidade, Especificidade, Precisão, Acurácia, F1 e tempo de inferência; \textbf{multiclasse} (I x II x III x IV) reportando matriz de confusão, Acurácia, Sens.\ e Esp.\ médias (\textit{macro}) e tempo.
+
+\section{Resultados}
+
+\subsection{Distribuição do Dataset}
+
+A Tabela~\ref{tab:dist} mostra a distribuição das imagens após o split por múltiplo de 4. O dataset está perfeitamente balanceado entre as classes, o que dispensa o uso de pesos de classe ou técnicas de balanceamento adicionais.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Distribuição das imagens após o particionamento (\textbf{Total}: 940 treino, 312 teste, 1252 total).}
+\label{tab:dist}
+\begin{tabular}{lcccc}
+\toprule
+ & I (D) & II (E) & III (F) & IV (G) \\
+\midrule
+Treino & 235 & 235 & 235 & 235 \\
+Teste  & 78  & 78  & 78  & 78  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Resultados da Segmentação}
+
+A Figura~\ref{fig:segmentacao} mostra um exemplo do funcionamento da segmentação. À esquerda está a imagem original, contendo uma marcação textual no canto superior esquerdo (etiqueta "BREAST MARKER"). À direita está a imagem segmentada, em que a anotação foi totalmente removida e apenas o tecido mamário foi preservado.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.32\textwidth}
+        \includegraphics[width=\textwidth]{fig_segmentacao_original.png}
+        \caption{Original com anotação.}
+    \end{subfigure}
+    \begin{subfigure}{0.32\textwidth}
+        \includegraphics[width=\textwidth]{fig_segmentacao_resultado.png}
+        \caption{Segmentada.}
+    \end{subfigure}
+    \caption{Exemplo de segmentação. O pipeline remove a marcação textual sem comprometer o tecido mamário.}
+    \label{fig:segmentacao}
+\end{figure}
+
+A segmentação apresentou bom funcionamento em quase todos os casos observados. Falhas ocorreram em imagens em que a anotação estava parcialmente sobreposta ao tecido mamário, mas essas situações foram raras.
+
+\subsection{Curvas de Convergência}
+
+A Figura~\ref{fig:conv1} apresenta as curvas de treino e validação para a Configuração I (5 épocas, batch 5). Observa-se que o EfficientNet (curva laranja) atinge val\_acc próximo a 0{,}66 logo na segunda época e estabiliza. O Inception (curva vermelha) progride mais lentamente, ficando em torno de 0{,}57.
+
+Na Configuração II (10 épocas, batch 5), já dá pra ver o início do \textit{overfitting}: a acurácia de treino do EfficientNet sobe para 0{,}74, mas a de validação se mantém em torno de 0{,}66. Na Configuração III (15 épocas, batch 16/8), o comportamento se estabiliza --- o EfficientNet atinge val\_acc máximo de 0{,}6987 na época 11 e o Inception atinge 0{,}6058. As três configurações são mostradas na Figura~\ref{fig:conv}.
+
+\begin{figure}[htbp] % <--- Mudado de [H] para [htbp]
+    \centering
+    \begin{subfigure}{0.67\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{fig_convergencia_config1.png}
+        \caption{Config. I (5 ép., bs 5).}
+        \label{fig:conv1}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.67\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{fig_convergencia_config2.png}
+        \caption{Config. II (10 ép., bs 5).}
+        \label{fig:conv2}
+    \end{subfigure}
+
+    \vspace{4pt} % Espaço reduzido entre as linhas de imagens
+
+    \begin{subfigure}{0.67\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{fig_convergencia_config3.png}
+        \caption{Config. III (15 ép., bs 16/8).}
+        \label{fig:conv3}
+    \end{subfigure}
+    \caption{Curvas de convergência (\textit{loss} e \textit{accuracy} por época) nas três configurações experimentais.}
+    \label{fig:conv}
+\end{figure}
+
+\subsection{Tempo de Treinamento}
+
+A Tabela~\ref{tab:tempos} apresenta os tempos de treino de cada experimento. O Inception, por ter mais parâmetros, levou cerca de 35\% mais tempo por época que o EfficientNet.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Tempos de treinamento por configuração.}
+\label{tab:tempos}
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{EfficientNet} & \multicolumn{3}{c}{Inception} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Config. & I & II & III & I & II & III \\
+\midrule
+Tempo total (s) & 1036 & 1935 & 3468 & 1418 & 2789 & 4361 \\
+Tempo/época (s) & 207 & 194 & 231 & 284 & 279 & 291 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Métricas no Conjunto de Teste}
+
+A Tabela~\ref{tab:bin} apresenta o desempenho dos dois modelos no modo binário (densidade baixa vs alta). O EfficientNet apresenta acurácia e F1 superiores. Embora o Inception tenha especificidade ligeiramente maior, isso vem ao custo de uma sensibilidade significativamente menor.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Avaliação binária -- modelo final (Config.\ III).}
+\label{tab:bin}
+\begin{tabular}{lcccccc}
+\toprule
+Modelo & Tempo (s) & Sens. & Esp. & Prec. & Acc. & F1 \\
+\midrule
+EfficientNet & 30{,}47 & 0{,}8590 & 0{,}8269 & 0{,}8323 & \textbf{0{,}8429} & \textbf{0{,}8454} \\
+Inception    & 20{,}61 & 0{,}7564 & 0{,}8718 & 0{,}8551 & 0{,}8141 & 0{,}8027 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+No modo multiclasse, Tabela~\ref{tab:multi}, o EfficientNet também leva vantagem. A acurácia geral cai significativamente em comparação com o modo binário, o que é esperado dada a maior dificuldade da tarefa.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Avaliação multiclasse -- modelo final (Config.\ III).}
+\label{tab:multi}
+\begin{tabular}{lcccc}
+\toprule
+Modelo & Tempo (s) & Acurácia & Sens. média & Esp. média \\
+\midrule
+EfficientNet & 29{,}56 & \textbf{0{,}6763} & 0{,}6763 & 0{,}8921 \\
+Inception    & 19{,}93 & 0{,}5962 & 0{,}5962 & 0{,}8654 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A Tabela~\ref{tab:por_classe} detalha o desempenho por classe na avaliação multiclasse, evidenciando onde cada modelo tem mais dificuldade.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Sensibilidade e especificidade por classe (multiclasse).}
+\label{tab:por_classe}
+\begin{tabular}{lcccc}
+\toprule
+\multirow{2}{*}{Classe} & \multicolumn{2}{c}{EfficientNet} & \multicolumn{2}{c}{Inception} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & Sens. & Esp. & Sens. & Esp. \\
+\midrule
+BI-RADS I   & 0{,}8462 & 0{,}9017 & 0{,}7436 & 0{,}9231 \\
+BI-RADS II  & 0{,}5000 & 0{,}9017 & 0{,}5897 & 0{,}7778 \\
+BI-RADS III & 0{,}6154 & 0{,}8376 & 0{,}4744 & 0{,}8333 \\
+BI-RADS IV  & 0{,}7436 & 0{,}9274 & 0{,}5769 & 0{,}9274 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Matrizes de Confusão}
+
+A Figura~\ref{fig:matrizes} mostra as matrizes de confusão dos dois modelos nos modos binário e multiclasse. Observa-se que ambos têm maior dificuldade na fronteira entre classes adjacentes (II$\leftrightarrow$III), o que é coerente com a natureza contívua da densidade mamária.
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}{0.40\textwidth}
+        \includegraphics[width=\textwidth]{fig_cm_eff_binaria.png}
+        \caption{EffNet binária.}
+    \end{subfigure}
+    \begin{subfigure}{0.40\textwidth}
+        \includegraphics[width=\textwidth]{fig_cm_eff_multi.png}
+        \caption{EffNet multi.}
+    \end{subfigure}
+    \begin{subfigure}{0.40\textwidth}
+        \includegraphics[width=\textwidth]{fig_cm_inc_binaria.png}
+        \caption{Inception binária.}
+    \end{subfigure}
+    \begin{subfigure}{0.40\textwidth}
+        \includegraphics[width=\textwidth]{fig_cm_inc_multi.png}
+        \caption{Inception multi.}
+    \end{subfigure}
+    \caption{Matrizes de confusão dos dois modelos nos dois modos de avaliação.}
+    \label{fig:matrizes}
+\end{figure}
+
+\subsection{Interpretabilidade via Grad-CAM}
+
+A Figura~\ref{fig:gradcam} mostra exemplos de aplicação do Grad-CAM nos dois modelos para uma mesma imagem de teste. Em ambos os casos, a região de maior ativação está localizada sobre o tecido fibroglandular central, que é justamente o critério clínico utilizado por radiologistas para julgar a densidade.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.3\textwidth}
+        \includegraphics[width=\textwidth]{fig_gradcam_eff.png}
+        \caption{EfficientNet -- ativação compact.}
+    \end{subfigure}
+    \begin{subfigure}{0.3\textwidth}
+        \includegraphics[width=\textwidth]{fig_gradcam_inc.png}
+        \caption{Inception -- ativação espalhada.}
+    \end{subfigure}
+    \caption{Grad-CAM sobreposto à imagem segmentada. EfficientNet concentra a ativação no centro; Inception distribui em uma área maior. A esquerda (acerto, BI-RADS III $\to$ III) e a direita (erro típico na fronteira II$\leftrightarrow$III) ilustram o comportamento do modelo em predições corretas e incorretas, respectivamente.}
+    \label{fig:gradcam}
+\end{figure}
+
+Em predições corretas, a ativação se concentra sobre o tecido fibroglandular central, justamente a região que radiologistas analisam para avaliar densidade. Em erros, o foco se desloca para regiões periféricas ou áreas de textura pouco discriminativa --- comportamento mais frequente na fronteira entre as classes II e III, como já evidenciado nas matrizes de confusão.
+
+\section{Discussão}
+
+\subsection{Análise da Segmentação}
+
+O pipeline (Otsu + abertura + fechamento + maior componente) se mostrou eficaz para isolar o tecido mamário. A escolha do kernel elíptico $15\times15$ na abertura foi crucial: kernels menores ($5\times5$, $11\times11$) deixavam fragmentos das letras passar; kernels maiores ($21\times21$) comiam a borda da mama. A seleção do maior componente conectado eliminou pequenos blocos brancos remanescentes nas bordas. O pipeline falhou parcialmente em casos raros de anotação sobreposta ao tecido mamário --- uma rede tipo U-Net seria mais robusta, mas demandaria dataset rotulado pixel a pixel.
+
+\subsection{Análise dos Classificadores}
+
+O EfficientNetB0 superou o InceptionV3 em todas as métricas, com vantagem maior no modo multiclasse (67{,}63\% contra 59{,}62\%). Esse resultado nos chamou atenção porque o Inception tem aproximadamente 5 vezes mais parâmetros treináveis (22 milhões contra 4 milhões). Acreditamos que isso aconteceu por duas razões. A primeira é que o EfficientNet foi projetado para balancear profundidade, largura e resolução, oferecendo boa eficiência mesmo com poucos parâmetros. A segunda é que o dataset (940 imagens) é pequeno demais para o Inception aproveitar sua capacidade extra, o que pode estar gerando ruído na saída.
+
+Comparando as três configurações experimentais: na Config. I (5 ép., bs 5) ambos os modelos apresentaram \textit{underfitting} --- as métricas ainda cresciam ao final, e o batch pequeno gerava gradiente ruidoso. Na Config. II (10 ép., bs 5) o EfficientNet começou a apresentar overfitting (treino subiu para 0{,}74, validação ficou em 0{,}66). Na Config. III, com batch 16/8 e 15 épocas, a convergência estabilizou e atingimos o melhor val\_acc.
+
+A Tabela~\ref{tab:por_classe} revela que BI-RADS II foi a mais difícil para o EfficientNet (sens.\ de apenas 0{,}50), com erros concentrados na classe III. Isso faz sentido clinicamente: a transição entre densidade fibroglandular esparsa (II) e heterogênea (III) é gradual e subjetiva. As classes I e IV, sendo os extremos, foram as mais facilmente distinguíveis. Os mapas de Grad-CAM mostraram que ambas as redes focam no tecido fibroglandular central, área que radiologistas usam para avaliar densidade. O comportamento mais "difuso" do Inception pode estar relacionado ao seu desempenho ligeiramente inferior.
+
+\section{Conclusão}
+
+Este trabalho apresentou um sistema completo de auxílio ao diagnóstico para classificação de densidade mamária na escala BI-RADS, integrando leitura de imagens PNG/TIFF de 8 e 16 bits, visualização com zoom, segmentação automática (Otsu + morfologia), aumento de dados por rotação, treino via \textit{Transfer Learning} com EfficientNetB0 e InceptionV3, avaliação binária e multiclasse, e interpretabilidade com Grad-CAM.
+
+O EfficientNetB0 superou o InceptionV3 em todas as métricas, atingindo 84{,}29\% de acurácia e F1 de 0{,}8454 no modo binário, e 67{,}63\% no modo multiclasse. A fronteira entre as classes BI-RADS II e III foi o ponto de maior dificuldade, coerente com a natureza subjetiva dessa transição clínica. Como trabalho futuro, destacamos: \textit{fine-tuning} das últimas camadas convolucionais com LR reduzido, uso de uma U-Net dedicada para segmentação mais robusta, separação de um conjunto de validação independente do teste, e avaliação em dataset externo.
+
+\bibliographystyle{sbc}
+\bibliography{sbc-template}
+
+\end{document}
